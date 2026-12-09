@@ -1,8 +1,8 @@
 {
   "id": "fnos-music",
   "name": "fnOS Music",
-  "version": "1.1.2",
-  "minAppVersion": "0.1.8",
+  "version": "1.2.0",
+  "minAppVersion": "0.1.19",
   "main": "index.js",
   "playback": "stream",
   "permissions": { "network": ["*"] },

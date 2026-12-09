@@ -19,5 +19,16 @@
   "Your fnOS Music address, such as https://fnos.example.com (without /music/login).": "飞牛音乐的地址，例如 https://fnos.example.com（不需要 /music/login）。",
   "Your fnOS Music username.": "飞牛音乐的用户名。",
   "Your fnOS Music password. It is kept by MyGo Music and only sent to the server you set.": "飞牛音乐的密码，由 MyGo Music 保存，只会发送到你设置的服务器。",
-  "Enter the fnOS Music server address in the plugin settings.": "请先在插件设置中填写飞牛音乐服务器地址。"
+  "Enter the fnOS Music server address in the plugin settings.": "请先在插件设置中填写飞牛音乐服务器地址。",
+  "The server address is not a web address.": "服务器地址不是有效的网址。",
+  "The server address must start with http:// or https://.": "服务器地址必须以 http:// 或 https:// 开头。",
+  "Can't reach the server.": "无法连接服务器。",
+  "The server returned a non-JSON response.": "服务器返回了非 JSON 响应。",
+  "The fnOS session has expired. Sign in again.": "飞牛音乐会话已过期，请重新登录。",
+  "Set your fnOS username and password in the plugin's settings.": "请在插件设置中填写飞牛音乐用户名和密码。",
+  "The server didn't return a session. Check your username and password.": "服务器没有返回会话，请检查用户名和密码。",
+  "The session changed. Please try again.": "会话已更改，请重试。",
+  "No such page.": "没有这个页面。",
+  "Untitled": "无标题",
+  "This file's format isn't supported by MyGo Music.": "MyGo Music 不支持此文件格式。"
 }

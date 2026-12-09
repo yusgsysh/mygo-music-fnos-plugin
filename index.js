@@ -15,6 +15,9 @@ const API_KEY = "6D5602D4-A342-4799-A0F0-BB795E7167D0";
 const API_PREFIX = "/music/api/v1";
 const COVER_PATH = "/static/cover";
 const PAGE = 50;
+const LIST_SIZE = 1000;
+const CACHE_TTL = 60 * 1000;
+const CACHE_LIMIT = 40;
 
 // --- small helpers ---------------------------------------------------------
 
@@ -49,16 +52,16 @@ function sessionCookie(token = load("token")) {
 // https://host/music/login. The API always lives at the origin under /music.
 function serverOrigin() {
   let s = setting("server").trim();
-  if (!s) throw fail("setup", "Enter the fnOS Music server address in the plugin settings.");
+  if (!s) throw fail("setup", host.t("Enter the fnOS Music server address in the plugin settings."));
   if (!/^https?:\/\//i.test(s)) s = "https://" + s;
   let u;
   try {
     u = new URL(s);
   } catch {
-    throw fail("setup", "The server address is not a web address.");
+    throw fail("setup", host.t("The server address is not a web address."));
   }
   if (u.protocol !== "http:" && u.protocol !== "https:") {
-    throw fail("setup", "The server address must start with http:// or https://.");
+    throw fail("setup", host.t("The server address must start with http:// or https://."));
   }
   return u.origin;
 }
@@ -191,6 +194,61 @@ function sha256Hex(text) {
 
 // --- requests --------------------------------------------------------------
 
+// Bounded, short-lived caches. Entries include in-flight work so simultaneous
+// home/search/library requests share one fetch instead of storming the server.
+const cache = new Map();
+let cacheGeneration = 0;
+let sessionEpoch = 0;
+
+function cacheKey(path) {
+  return sessionEpoch + ":" + serverOrigin() + ":" + setting("username") + ":" + path;
+}
+
+function clearCache() {
+  cacheGeneration++;
+  cache.clear();
+}
+
+function trimCache() {
+  while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+}
+
+function cached(key, loader) {
+  const existing = cache.get(key);
+  if (existing && existing.expires > Date.now()) {
+    // Keep recently used entries at the end of the eviction order.
+    cache.delete(key);
+    cache.set(key, existing);
+    if (existing.value !== undefined) return Promise.resolve(existing.value);
+    return existing.promise;
+  }
+  if (existing) cache.delete(key);
+  const generation = cacheGeneration;
+  const epoch = sessionEpoch;
+  const entry = { expires: Infinity, value: undefined, promise: null };
+  entry.promise = Promise.resolve()
+    .then(() => {
+      if (generation !== cacheGeneration || epoch !== sessionEpoch) {
+        throw fail("signIn", host.t("The session changed. Please try again."));
+      }
+      return loader();
+    })
+    .then((value) => {
+      if (generation === cacheGeneration && epoch === sessionEpoch && cache.get(key) === entry) {
+        entry.value = value;
+        entry.expires = Date.now() + CACHE_TTL;
+      }
+      return value;
+    })
+    .catch((e) => {
+      if (cache.get(key) === entry) cache.delete(key);
+      throw e;
+    });
+  cache.set(key, entry);
+  trimCache();
+  return entry.promise;
+}
+
 function signRequest(method, pathname, params, bodyText) {
   let data;
   if (method === "GET") {
@@ -211,7 +269,7 @@ function signRequest(method, pathname, params, bodyText) {
   return `nonce=${nonce}&timestamp=${timestamp}&sign=${signature}`;
 }
 
-async function rawRequest(method, path, params, body, withSession) {
+async function rawRequest(method, path, params, body, withSession, token = load("token")) {
   const url = new URL(apiURL(path));
   if (params) {
     for (const key of Object.keys(params)) {
@@ -226,7 +284,7 @@ async function rawRequest(method, path, params, body, withSession) {
   };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (withSession !== false) {
-    const cookie = sessionCookie();
+    const cookie = sessionCookie(token);
     if (cookie) headers.Cookie = cookie;
   }
 
@@ -238,7 +296,8 @@ async function rawRequest(method, path, params, body, withSession) {
       body: body === undefined ? undefined : bodyText,
     });
   } catch (e) {
-    throw new Error("Can't reach " + serverOrigin() + ": " + (e && e.message ? e.message : e));
+    throw new Error(host.t("Can't reach the server.") + " " + serverOrigin() + ": " +
+      (e && e.message ? e.message : e));
   }
 
   const text = await res.text();
@@ -246,25 +305,32 @@ async function rawRequest(method, path, params, body, withSession) {
   try {
     json = JSON.parse(text);
   } catch {
-    throw new Error("The server answered with something that isn't song data.");
+    throw new Error(host.t("The server returned a non-JSON response.") + " HTTP " + res.status);
   }
 
   if (json && json.code === 0) return json.data;
 
   const message = json && json.msg ? String(json.msg) : `HTTP ${res.status}`;
-  if (res.status === 401 || (json && json.code === 99999) || /token/i.test(message)) {
-    const e = fail("signIn", "The fnOS session has expired. Sign in again.");
+  const authFailure = res.status === 401 || (json && json.code === 99999) ||
+    /unauthorized|not\s+(?:logged\s+in|authenticated)|login\s+required|(?:expired|invalid)(?:\s+or\s+revoked)?\s+(?:session|auth|token)|(?:session|auth|token)(?:\s+(?:has\s+|is\s+))?(?:expired|invalid)/i.test(message);
+  if (authFailure) {
+    const e = fail("signIn", host.t("The fnOS session has expired. Sign in again."));
     e.auth = true;
     throw e;
   }
-  throw new Error(message);
+  const e = new Error(host.t(message));
+  if (/no\s+(?:data|records|lyrics?|history|results?)|not\s+found|does\s+not\s+exist|不存在|无数据|未找到|没有(?:数据|歌词|记录|找到)/i.test(message)) {
+    e.noData = true;
+  }
+  throw e;
 }
 
 async function login() {
+  const epoch = sessionEpoch;
   const username = setting("username").trim();
   const password = setting("password");
   if (!username || !password) {
-    throw fail("setup", "Set your fnOS username and password in the plugin's settings.");
+    throw fail("setup", host.t("Set your fnOS username and password in the plugin's settings."));
   }
   const data = await rawRequest(
     "POST",
@@ -274,7 +340,10 @@ async function login() {
     false,
   );
   if (!data || !data.userToken) {
-    throw fail("signIn", "The server didn't return a session. Check your username and password.");
+    throw fail("signIn", host.t("The server didn't return a session. Check your username and password."));
+  }
+  if (epoch !== sessionEpoch) {
+    throw fail("signIn", host.t("The session changed. Please try again."));
   }
   save("token", data.userToken);
   const user = data.user || {};
@@ -287,19 +356,37 @@ async function login() {
 }
 
 function forgetSession() {
+  sessionEpoch++;
+  authPending = null;
+  clearCache();
   drop("token");
   drop("account");
 }
 
 async function api(method, path, params, body) {
   if (!load("token")) await ensureSession();
+  const token = load("token");
+  const epoch = sessionEpoch;
+  if (!token) throw fail("signIn", host.t("The session changed. Please try again."));
   try {
-    return await rawRequest(method, path, params, body);
+    return await rawRequest(method, path, params, body, true, token);
   } catch (e) {
     if (e && e.auth) {
-      forgetSession();
-      await ensureSession();
-      return rawRequest(method, path, params, body);
+      // A late 401 from an old session must never clear a newer login.
+      if (epoch !== sessionEpoch) throw e;
+      // Refresh within the same session epoch; only an explicit sign-out or
+      // settings change invalidates work that is already in progress.
+      if (load("token") === token) {
+        drop("token");
+        drop("account");
+        authPending = null;
+      }
+      if (!load("token")) await ensureSession();
+      const nextToken = load("token");
+      if (!nextToken || epoch !== sessionEpoch) {
+        throw fail("signIn", host.t("The session changed. Please try again."));
+      }
+      return rawRequest(method, path, params, body, true, nextToken);
     }
     throw e;
   }
@@ -311,11 +398,16 @@ let authPending = null;
 async function ensureSession() {
   if (load("token")) return;
   if (!authPending) {
-    authPending = login().finally(() => {
-      authPending = null;
+    const epoch = sessionEpoch;
+    const pending = login().finally(() => {
+      if (authPending === pending) authPending = null;
     });
+    authPending = { epoch, promise: pending };
   }
-  await authPending;
+  if (authPending.epoch !== sessionEpoch) {
+    throw fail("signIn", host.t("The session changed. Please try again."));
+  }
+  await authPending.promise;
 }
 
 // --- shapes ----------------------------------------------------------------
@@ -344,7 +436,7 @@ function trackOf(t) {
   const album = t.album || {};
   return {
     id: t.guid,
-    name: t.title || "Untitled",
+    name: t.title || host.t("Untitled"),
     artists: (t.artists || []).map(artistOf).filter(Boolean),
     album: {
       ...albumOf(album),
@@ -384,20 +476,47 @@ function pageOf(data, offset, size) {
   return { list, more: offset + list.length < total };
 }
 
+// Read every page sequentially. Besides avoiding truncated large libraries,
+// sequential paging keeps the request rate bounded even for very large ones.
+async function fetchAll(path, params, size = LIST_SIZE) {
+  const rows = [];
+  let total = Infinity;
+  let page = 1;
+  const epoch = sessionEpoch;
+  while (page === 1 || rows.length < total) {
+    if (epoch !== sessionEpoch) {
+      throw fail("signIn", host.t("The session changed. Please try again."));
+    }
+    let data;
+    try {
+      data = await api("GET", path, { ...params, page, size });
+    } catch (e) {
+      if (e.noData) break;
+      throw e;
+    }
+    const list = (data && data.list) || [];
+    rows.push(...list);
+    total = typeof data?.total === "number" ? Math.max(data.total, rows.length) : rows.length;
+    if (list.length === 0) break;
+    page++;
+  }
+  return { list: rows, total };
+}
+
 // --- account ---------------------------------------------------------------
 
 export async function signIn() {
   forgetSession();
-  return await login();
+  return await ensureSession();
 }
 
 export function signOut() {
   const token = load("token");
-  if (token) {
-    // Let the server forget the session too, without waiting for it.
-    rawRequest("POST", "/user/logout", null, undefined, true).catch(() => {});
-  }
   forgetSession();
+  if (token) {
+    // Notify the server using the captured old token, without waiting for it.
+    rawRequest("POST", "/user/logout", null, undefined, true, token).catch(() => {});
+  }
 }
 
 export function account() {
@@ -408,124 +527,131 @@ export function account() {
 export function setSetting({ key }) {
   if (key === "server" || key === "username" || key === "password") {
     forgetSession();
+  } else {
+    clearCache();
   }
 }
 
 // --- home and pages --------------------------------------------------------
 
 async function listPlaylists() {
-  const data = await api("GET", "/playlist/list");
-  const rows = (data && data.list) || [];
+  const data = await fetchAll("/playlist/list", {});
+  const rows = data.list;
   if (rows.length === 0) return [];
-  const guids = rows.map((p) => p.guid);
   let counts = {};
-  try {
-    const detail = await api("GET", "/playlist/batch-detail", { guids: guids.join(",") });
-    counts = Object.fromEntries(
-      ((detail && detail.list) || []).map((p) => [p.guid, p.trackCount || 0]),
-    );
-  } catch {
-    counts = {};
+  for (let i = 0; i < rows.length; i += 50) {
+    const guids = rows.slice(i, i + 50).map((p) => p.guid);
+    try {
+      const detail = await api("GET", "/playlist/batch-detail", { guids: guids.join(",") });
+      counts = {
+        ...counts,
+        ...Object.fromEntries(
+          ((detail && detail.list) || []).map((p) => [p.guid, p.trackCount || 0]),
+        ),
+      };
+    } catch {
+      // Counts are optional; a failed batch must not hide the playlists.
+    }
   }
   return rows.map((p) => playlistOf(p, counts[p.guid]));
 }
 
-export async function home() {
-  const [tracks, albums, artists, playlists] = await Promise.all([
-    api("GET", "/track/list", { page: 1, size: 20 }),
-    api("GET", "/album/list", { page: 1, size: 12 }),
-    api("GET", "/artist/list", { page: 1, size: 12 }),
-    listPlaylists(),
-  ]);
+function cachedPlaylists() {
+  return cached(cacheKey("playlists"), listPlaylists);
+}
 
-  return {
-    title: host.t("fnOS Music"),
-    sections: [
-      {
-        title: host.t("Recently Added"),
-        tracks: trackList(tracks),
-        morePage: "songs",
-      },
-      {
-        title: host.t("Albums"),
-        albums: albumList(albums),
-        morePage: "albums",
-        empty: host.t("No albums"),
-      },
-      {
-        title: host.t("Artists"),
-        artists: artistList(artists),
-        morePage: "artists",
-        empty: host.t("No artists"),
-      },
-      {
-        title: host.t("Playlists"),
-        playlists,
-        morePage: "playlists",
-        empty: host.t("No playlists yet"),
-      },
-    ],
-  };
+export function home() {
+  return cached(cacheKey("home"), async () => {
+    const [tracks, albums, artists, playlists] = await Promise.all([
+      api("GET", "/track/list", { page: 1, size: 20 }),
+      api("GET", "/album/list", { page: 1, size: 12 }),
+      api("GET", "/artist/list", { page: 1, size: 12 }),
+      cachedPlaylists(),
+    ]);
+
+    return {
+      title: host.t("fnOS Music"),
+      sections: [
+        {
+          title: host.t("Recently Added"),
+          tracks: trackList(tracks),
+          morePage: "songs",
+        },
+        {
+          title: host.t("Albums"),
+          albums: albumList(albums),
+          morePage: "albums",
+          empty: host.t("No albums"),
+        },
+        {
+          title: host.t("Artists"),
+          artists: artistList(artists),
+          morePage: "artists",
+          empty: host.t("No artists"),
+        },
+        {
+          title: host.t("Playlists"),
+          playlists,
+          morePage: "playlists",
+          empty: host.t("No playlists yet"),
+        },
+      ],
+    };
+  });
 }
 
 export async function browse({ page }) {
-  if (page === "songs") {
-    const data = await api("GET", "/track/list", { page: 1, size: 1000 });
-    return {
-      title: host.t("Songs"),
-      sections: [{ title: host.t("All Songs"), tracks: trackList(data) }],
-    };
+  if (page !== "songs" && page !== "albums" && page !== "artists" && page !== "playlists") {
+    throw fail("unavailable", host.t("No such page."));
   }
-  if (page === "albums") {
-    const data = await api("GET", "/album/list", { page: 1, size: 1000 });
-    return {
-      title: host.t("Albums"),
-      sections: [{ title: host.t("All Albums"), albums: albumList(data) }],
-    };
-  }
-  if (page === "artists") {
-    const data = await api("GET", "/artist/list", { page: 1, size: 1000 });
-    return {
-      title: host.t("Artists"),
-      sections: [{ title: host.t("All Artists"), artists: artistList(data) }],
-    };
-  }
-  if (page === "playlists") {
+  return cached(cacheKey("browse:" + page), async () => {
+    if (page === "songs") {
+      const data = await fetchAll("/track/list", {});
+      return {
+        title: host.t("Songs"),
+        sections: [{ title: host.t("All Songs"), tracks: trackList(data) }],
+      };
+    }
+    if (page === "albums") {
+      const data = await fetchAll("/album/list", {});
+      return {
+        title: host.t("Albums"),
+        sections: [{ title: host.t("All Albums"), albums: albumList(data) }],
+      };
+    }
+    if (page === "artists") {
+      const data = await fetchAll("/artist/list", {});
+      return {
+        title: host.t("Artists"),
+        sections: [{ title: host.t("All Artists"), artists: artistList(data) }],
+      };
+    }
     return {
       title: host.t("Playlists"),
-      sections: [{ title: host.t("My Playlists"), playlists: await listPlaylists() }],
+      sections: [{ title: host.t("My Playlists"), playlists: await cachedPlaylists() }],
     };
-  }
-  throw fail("unavailable", "No such page.");
+  });
 }
 
 // --- search ----------------------------------------------------------------
 
-export async function search({ query, kind, offset = 0 }) {
+export function search({ query, kind, offset = 0 }) {
   const q = (query || "").trim();
-  if (!q) return { [kind]: [], more: false };
-
-  if (kind === "tracks") {
-    const data = await api("GET", "/search/track", { q });
+  const types = {
+    tracks: ["track", trackOf],
+    albums: ["album", albumOf],
+    artists: ["artist", (a) => artistOf(a)],
+    playlists: ["playlist", (p) => playlistOf(p)],
+  };
+  const spec = types[kind];
+  if (!q || !spec) return Promise.resolve({ [kind]: [], more: false });
+  return cached(cacheKey("search:" + kind + ":" + q), () =>
+    api("GET", "/search/" + spec[0], { q }),
+  ).then((data) => {
     const page = pageOf(data, offset, PAGE);
-    return { tracks: page.list.map(trackOf), more: page.more };
-  }
-  if (kind === "albums") {
-    const data = await api("GET", "/search/album", { q });
-    const page = pageOf(data, offset, PAGE);
-    return { albums: page.list.map(albumOf), more: page.more };
-  }
-  if (kind === "artists") {
-    const data = await api("GET", "/search/artist", { q });
-    const page = pageOf(data, offset, PAGE);
-    return { artists: page.list.map(artistOf).filter(Boolean), more: page.more };
-  }
-  if (kind === "playlists") {
-    const data = await api("GET", "/search/playlist", { q });
-    const page = pageOf(data, offset, PAGE);
-    return { playlists: page.list.map((p) => playlistOf(p)), more: page.more };
-  }
-  return { [kind]: [], more: false };
+    const list = page.list.map(spec[1]).filter(Boolean);
+    return { [kind]: list, more: page.more };
+  });
 }
 
 export async function suggest({ query }) {
@@ -549,8 +675,9 @@ export async function recent() {
   try {
     const data = await api("GET", "/play-history/list", { page: 1, size: 50 });
     return trackList(data);
-  } catch {
-    return [];
+  } catch (e) {
+    if (e.noData) return [];
+    throw e;
   }
 }
 
@@ -566,104 +693,175 @@ export async function liked({ offset = 0 }) {
   return { tracks: list, more: offset + list.length < total };
 }
 
+let likedGeneration = 0;
+const LIKED_SIZE = 300;
+
+function likedState() {
+  const key = cacheKey("liked");
+  const entry = cache.get(key);
+  if (entry && (entry.expires > Date.now() || entry.value?.pending)) {
+    cache.delete(key);
+    cache.set(key, entry);
+    return entry.value;
+  }
+  if (entry) cache.delete(key);
+  const state = {
+    ids: new Set(),
+    scanned: 0,
+    nextPage: 1,
+    total: Infinity,
+    done: false,
+    pending: null,
+    epoch: sessionEpoch,
+    generation: likedGeneration,
+  };
+  cache.set(key, { value: state, expires: Date.now() + CACHE_TTL, promise: null });
+  trimCache();
+  return state;
+}
+
+function scanLikedPage(state) {
+  if (state.pending) return state.pending;
+  const epoch = sessionEpoch;
+  const generation = likedGeneration;
+  const page = state.nextPage;
+  state.pending = api("GET", "/favorite-track/list", {
+    page,
+    size: LIKED_SIZE,
+    sort: "favoriteAt,desc",
+  }).then((data) => {
+    if (epoch !== sessionEpoch || generation !== likedGeneration ||
+        epoch !== state.epoch || generation !== state.generation) {
+      throw fail("signIn", host.t("The session changed. Please try again."));
+    }
+    const rows = (data && data.list) || [];
+    for (const row of rows) state.ids.add(row.guid);
+    state.scanned += rows.length;
+    state.total = typeof data?.total === "number" ? Math.max(data.total, state.scanned) : state.scanned;
+    state.nextPage++;
+    state.done = rows.length === 0 || state.scanned >= state.total;
+    const key = cacheKey("liked");
+    const entry = cache.get(key);
+    if (entry && entry.value === state) entry.expires = Date.now() + CACHE_TTL;
+  }).catch((e) => {
+    if (e.noData) state.done = true;
+    else throw e;
+  }).finally(() => {
+    state.pending = null;
+  });
+  return state.pending;
+}
+
 export async function isLiked({ ids }) {
   const wanted = new Set(ids || []);
-  const found = new Set();
-  let total = Infinity;
-  for (let page = 1; page <= 5 && found.size < wanted.size; page++) {
-    const data = await api("GET", "/favorite-track/list", {
-      page,
-      size: 300,
-      sort: "favoriteAt,desc",
-    });
-    const rows = (data && data.list) || [];
-    for (const row of rows) found.add(row.guid);
-    total = typeof data?.total === "number" ? data.total : rows.length;
-    if (rows.length === 0 || page * 300 >= total) break;
+  if (wanted.size === 0) return {};
+  while (true) {
+    const state = likedState();
+    try {
+      while (!state.done) {
+        if ([...wanted].every((id) => state.ids.has(id))) break;
+        await scanLikedPage(state);
+      }
+      return Object.fromEntries((ids || []).map((id) => [id, state.ids.has(id)]));
+    } catch (e) {
+      // A like/unlike invalidated the scan; restart against the new state.
+      if (state.generation !== likedGeneration) continue;
+      throw e;
+    }
   }
-  return Object.fromEntries((ids || []).map((id) => [id, found.has(id)]));
 }
 
 export async function like({ id, on }) {
   await api("POST", on ? "/favorite-track/create" : "/favorite-track/delete", null, {
     trackGUID: id,
   });
+  likedGeneration++;
+  const key = cacheKey("liked");
+  if (cache.get(key)?.value?.ids instanceof Set) cache.delete(key);
 }
 
 // --- albums and artists ----------------------------------------------------
 
-export async function album({ id }) {
-  const [detail, tracks] = await Promise.all([
-    api("GET", "/album/detail", { guid: id }),
-    api("GET", "/track/album-detail/list", {
-      albumGUID: id,
-      page: 1,
-      size: 500,
-      sort: "trackNo,asc",
-    }),
-  ]);
-  const list = trackList(tracks);
-  const a = albumOf(detail);
-  if (a.artists.length === 0) {
-    const seen = new Set();
-    for (const track of list) {
-      for (const artist of track.artists) {
-        if (!seen.has(artist.id)) {
-          seen.add(artist.id);
-          a.artists.push(artist);
+export function album({ id }) {
+  return cached(cacheKey("album:" + id), async () => {
+    const [detail, tracks] = await Promise.all([
+      api("GET", "/album/detail", { guid: id }),
+      fetchAll("/track/album-detail/list", {
+        albumGUID: id,
+        sort: "trackNo,asc",
+      }, 500),
+    ]);
+    const list = trackList(tracks);
+    const a = albumOf(detail);
+    if (a.artists.length === 0) {
+      const seen = new Set();
+      for (const track of list) {
+        for (const artist of track.artists) {
+          if (!seen.has(artist.id)) {
+            seen.add(artist.id);
+            a.artists.push(artist);
+          }
         }
       }
     }
-  }
-  return { album: a, tracks: list };
+    return { album: a, tracks: list };
+  });
 }
 
-export async function artist({ id }) {
-  const [detail, tracks, albums] = await Promise.all([
-    api("GET", "/artist/detail", { guid: id }),
-    api("GET", "/track/artist-detail/list", {
-      artistGUID: id,
-      page: 1,
-      size: 200,
-      sort: "newTrackAddedAt,desc",
-    }),
-    api("GET", "/album/artist-detail/list", {
-      artistGUID: id,
-      page: 1,
-      size: 100,
-      sort: "newTrackAddedAt,desc",
-    }),
-  ]);
-  return {
-    artist: artistOf(detail),
-    tracks: trackList(tracks),
-    albums: albumList(albums),
-  };
+export function artist({ id }) {
+  return cached(cacheKey("artist:" + id), async () => {
+    const [detail, tracks, albums] = await Promise.all([
+      api("GET", "/artist/detail", { guid: id }),
+      fetchAll("/track/artist-detail/list", {
+        artistGUID: id,
+        sort: "newTrackAddedAt,desc",
+      }, 200),
+      fetchAll("/album/artist-detail/list", {
+        artistGUID: id,
+        sort: "newTrackAddedAt,desc",
+      }, 100),
+    ]);
+    return {
+      artist: artistOf(detail),
+      tracks: trackList(tracks),
+      albums: albumList(albums),
+    };
+  });
 }
 
 // --- playlists -------------------------------------------------------------
 
-export async function playlists() {
-  return await listPlaylists();
+export function playlists() {
+  return cachedPlaylists();
 }
 
-export async function playlist({ id }) {
-  const [detail, tracks] = await Promise.all([
-    api("GET", "/playlist/detail", { guid: id }),
-    api("GET", "/track/playlist-detail/list", {
-      playlistGUID: id,
-      page: 1,
-      size: 1000,
-      sort: "trackAddedAt,asc",
-    }),
-  ]);
-  const list = trackList(tracks);
-  const p = playlistOf(detail, list.length);
-  return { ...p, tracks: list };
+export function playlist({ id }) {
+  return cached(cacheKey("playlist:" + id), async () => {
+    const [detail, tracks] = await Promise.all([
+      api("GET", "/playlist/detail", { guid: id }),
+      fetchAll("/track/playlist-detail/list", {
+        playlistGUID: id,
+        sort: "trackAddedAt,asc",
+      }),
+    ]);
+    const list = trackList(tracks);
+    const p = playlistOf(detail, list.length);
+    return { ...p, tracks: list };
+  });
+}
+
+function invalidatePlaylists(id) {
+  for (const key of [...cache.keys()]) {
+    if (key.endsWith(":playlists") || key.endsWith(":home") ||
+        key.endsWith(":browse:playlists") || (id && key.endsWith(":playlist:" + id))) {
+      cache.delete(key);
+    }
+  }
 }
 
 export async function createPlaylist({ name }) {
   const data = await api("POST", "/playlist/create", null, { name, coverId: null });
+  invalidatePlaylists();
   return playlistOf(data);
 }
 
@@ -679,10 +877,12 @@ export async function renamePlaylist({ id, name }) {
     name,
     coverId: detail ? detail.coverId || null : null,
   });
+  invalidatePlaylists(id);
 }
 
 export async function deletePlaylist({ id }) {
   await api("POST", "/playlist/delete", null, { guid: id });
+  invalidatePlaylists(id);
 }
 
 export async function addToPlaylist({ id, trackIds }) {
@@ -690,6 +890,7 @@ export async function addToPlaylist({ id, trackIds }) {
     guid: id,
     trackGUIDs: trackIds,
   });
+  invalidatePlaylists(id);
 }
 
 export async function removeFromPlaylist({ id, trackIds }) {
@@ -697,6 +898,7 @@ export async function removeFromPlaylist({ id, trackIds }) {
     guid: id,
     trackGUIDs: trackIds,
   });
+  invalidatePlaylists(id);
 }
 
 // --- lyrics ----------------------------------------------------------------
@@ -705,8 +907,9 @@ export async function lyrics({ id }) {
   let data;
   try {
     data = await api("GET", "/lyric/list", { trackGUID: id });
-  } catch {
-    return { lrc: "" };
+  } catch (e) {
+    if (e.noData) return { lrc: "" };
+    throw e;
   }
   const rows = (data && data.list) || [];
   if (rows.length === 0) return { lrc: "" };
@@ -737,7 +940,7 @@ export async function stream({ id }) {
   const spec = (meta && meta.audioSpec) || {};
   const type = audioType(spec);
   if (!type) {
-    throw fail("unavailable", "This file's format isn't supported by MyGo Music.");
+    throw fail("unavailable", host.t("This file's format isn't supported by MyGo Music."));
   }
   const cookie = sessionCookie();
   return {
